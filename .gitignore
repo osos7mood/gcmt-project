@@ -1,0 +1,8 @@
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+
+# raw data is large; 01_get_data.R explains how to get it
+data/*.ndk
+*.ndk.txt
