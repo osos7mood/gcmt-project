@@ -1,0 +1,418 @@
+---
+title: "Depth, Fault Type and Size of Global Earthquakes, 1976–2020"
+subtitle: "STAT 380 Final Project — Group 10: Global Centroid Moment Tensor Catalogue"
+author: "Mohammed Alghamdi, Victor Deni, Ewan Durnan"
+date: "December 18, 2026"
+format:
+  html:
+    toc: true
+    number-sections: true
+    embed-resources: true
+    fig-width: 7
+    fig-height: 4.2
+  typst:
+    toc: true
+    number-sections: true
+    fig-width: 6.5
+    fig-height: 3.8
+    fig-format: png
+    fig-dpi: 200
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r setup}
+library(tidyverse)
+library(rpart)
+library(ranger)
+library(knitr)
+
+# Rebuild the tidy table from the raw catalogue if it is not there yet
+if (!file.exists("data/quakes.csv")) source("01_get_data.R")
+
+quakes_all <- read_csv("data/quakes.csv", show_col_types = FALSE) |>
+  mutate(
+    depth_class = cut(depth, breaks = c(-Inf, 70, 300, Inf),
+                      labels = c("Shallow", "Intermediate", "Deep")),
+    fault = factor(fault, levels = c("thrust", "strike-slip", "normal")),
+    zone = case_when(
+      lon >= 100 | lon < -150 ~ "Western Pacific",
+      lon < -30               ~ "Americas",
+      lat >= 0                ~ "Europe, Middle East & Asia",
+      TRUE                    ~ "Africa & Indian/S. Atlantic Oceans"
+    )
+  )
+
+cutoff <- 5.0
+quakes <- filter(quakes_all, mw >= cutoff)
+
+fmt <- function(x, d = 0) format(round(x, d), big.mark = ",", nsmall = d)
+cramers_v <- function(tb) {
+  cs <- suppressWarnings(chisq.test(tb))
+  unname(sqrt(cs$statistic / (sum(tb) * (min(dim(tb)) - 1))))
+}
+theme_set(theme_minimal(base_size = 11))
+fault_cols <- c(thrust = "#D9622B", `strike-slip` = "#4C78A8", normal = "#7A9E5A")
+n_neg <- sum(quakes_all$depth < 0)
+```
+
+# Introduction
+
+Earthquakes differ in where they happen, how deep they start, how the ground moves and how large they are. The Global Centroid Moment Tensor (GCMT) catalogue records these properties for nearly every moderate-to-large earthquake worldwide since 1976 (Dziewonski et al., 1981; Ekström et al., 2012). We use it to study how earthquake **depth** relates to two other properties: the **type of faulting** and the earthquake's **size**.
+
+Depth, fault type and size all reflect the tectonic setting in which an earthquake occurs, so none of them causes the others. Following feedback on our midpoint presentation, we therefore treat the first two questions as questions about **association**, not about one variable driving another. Our research questions are:
+
+1. **Fault type and depth (inference).** Is the mix of fault types (thrust, normal, strike-slip) different at different depths, and does this hold within geographic regions?
+2. **Size and depth (inference).** Are deeper earthquakes larger on average, once we account for how the sample was selected?
+3. **Predicting size (prediction).** How well can depth and fault type predict an earthquake's moment magnitude?
+
+# Data
+
+## Source
+
+The GCMT catalogue is maintained by the Global CMT Project at Lamont–Doherty Earth Observatory and distributed at globalcmt.org. We used the full catalogue file covering January 1976 to December 2020 (`jan76_dec20.ndk`), which contains **`r fmt(nrow(quakes_all))` earthquakes**. Events after 2020 are distributed in separate monthly files and were not included.
+
+## Wrangling
+
+The raw file is plain text in the "ndk" format: each earthquake occupies five fixed-width lines of 80 characters, with each value at a fixed character position. We grouped the lines in fives and extracted each field by position to obtain one row per earthquake (`01_get_data.R`). From the extracted fields we built the variables in @tbl-vars.
+
+| Variable | Description |
+|---|---|
+| `date`, `year` | Origin date of the earthquake |
+| `lat`, `lon` | Epicentre latitude and longitude (degrees) |
+| `depth` | Hypocentre depth (km) |
+| `region` | Geographic region name given in the catalogue |
+| `mw` | Moment magnitude, $M_w = \tfrac{2}{3}(\log_{10} M_0 - 16.1)$, from the scalar seismic moment $M_0$ in dyne-cm (Hanks & Kanamori, 1979) |
+| `fault` | Fault type from the rake angle of the first nodal plane: thrust (45° to 135°), normal (−135° to −45°), otherwise strike-slip |
+| `depth_class` | Shallow (< 70 km), intermediate (70–300 km), deep (> 300 km) |
+| `zone` | Four broad longitude/latitude zones used for the regional check (@sec-regions) |
+
+: Variables used in the analysis. {#tbl-vars}
+
+Two decisions deserve comment. First, the three-way fault classification is a simplification: earthquakes with oblique slip (rake near ±45° or ±135°) are assigned to whichever class their rake falls in, and the strike-slip class also absorbs events that are partly oblique. Second, `r n_neg` earthquakes have small negative depths (between −1.1 and −0.1 km), which are recording conventions for events at or very near the surface. They are kept and fall in the shallow class; removing them changes no result.
+
+## Magnitude threshold {#sec-threshold}
+
+The catalogue does not record every small earthquake: whether a magnitude-4.5 event is detected and solved depends on its location, depth and the year, because the global seismic network has changed over time. Including small events would therefore mix a complete sample of large earthquakes with an incomplete, unevenly selected sample of small ones. Our main analysis uses earthquakes with **$M_w \geq$ `r cutoff`** (`r fmt(nrow(quakes))` events, `r round(100 * nrow(quakes) / nrow(quakes_all))`% of the catalogue).
+
+Any threshold also creates a risk, raised by our instructor and peers: if the smallest earthquakes that survive the cut are mostly shallow, a threshold can create or hide a relationship between depth and magnitude. We therefore repeat every inferential result at thresholds of **5.0, 5.5 and 6.0** (and with no threshold) and report how the conclusions change.
+
+# Exploratory analysis
+
+```{r fig-map}
+#| label: fig-map
+#| fig-cap: "Epicentres of earthquakes with Mw ≥ 5.0, coloured by depth. Deep earthquakes are confined to a few subduction zones."
+#| fig-height: 4
+ggplot(arrange(quakes, depth), aes(lon, lat, colour = depth)) +
+  borders("world", colour = "grey75", fill = "grey95", linewidth = 0.2) +
+  geom_point(size = 0.25, alpha = 0.6) +
+  scale_colour_viridis_c(option = "plasma", direction = -1, name = "Depth (km)") +
+  coord_quickmap(xlim = c(-180, 180), ylim = c(-75, 85), expand = FALSE) +
+  labs(x = NULL, y = NULL)
+```
+
+@fig-map shows the familiar pattern of plate boundaries: most earthquakes outline the Pacific "Ring of Fire", the Alpine–Himalayan belt and the mid-ocean ridges. Deep earthquakes (dark points) occur almost only in a few places, mainly the western Pacific (Japan, the Kuril Islands, Tonga–Fiji, Indonesia) and western South America.
+
+```{r depth-summary}
+dc <- count(quakes, depth_class) |> mutate(pct = 100 * n / sum(n))
+```
+
+```{r fig-depth}
+#| label: fig-depth
+#| fig-cap: "Distribution of depth (log scale). Most earthquakes are shallow; the dashed lines mark the 70 km and 300 km class boundaries."
+#| fig-height: 3.2
+ggplot(filter(quakes, depth > 0), aes(depth)) +
+  geom_histogram(bins = 60, fill = "#4C78A8", colour = "white", linewidth = 0.1) +
+  geom_vline(xintercept = c(70, 300), linetype = "dashed") +
+  scale_x_log10(breaks = c(1, 3, 10, 30, 70, 300, 700)) +
+  labs(x = "Depth (km, log scale)", y = "Number of earthquakes")
+```
+
+Depth is very right-skewed (@fig-depth): `r round(dc$pct[1])`% of earthquakes are shallow, `r round(dc$pct[2])`% intermediate and only `r round(dc$pct[3], 1)`% deep. The tall spikes at 10 km and 33 km are not real clusters of earthquakes: they are standard default depths assigned to shallow events whose depth could not be determined. Because of this skew, we plot depth on a log scale, as suggested by a peer; magnitude itself is already a logarithmic measure.
+
+```{r fig-fault-depth}
+#| label: fig-fault-depth
+#| fig-cap: "Share of each fault type within each depth class (Mw ≥ 5.0)."
+#| fig-height: 3.2
+quakes |>
+  count(depth_class, fault) |>
+  group_by(depth_class) |> mutate(p = n / sum(n)) |>
+  ggplot(aes(depth_class, p, fill = fault)) +
+  geom_col(width = 0.65) +
+  geom_text(aes(label = scales::percent(p, 1)), position = position_stack(vjust = 0.5),
+            colour = "white", size = 3.3) +
+  scale_fill_manual(values = fault_cols, name = "Fault type") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = NULL, y = "Share of earthquakes")
+```
+
+@fig-fault-depth suggests that thrust faulting becomes much rarer with depth, while strike-slip and normal faulting become more common.
+
+```{r fig-mw-depth}
+#| label: fig-mw-depth
+#| fig-cap: "Magnitude against depth (log scale) for the full catalogue. Points below the red line (Mw = 5.0) are excluded from the main analysis; they are concentrated at shallow depths."
+#| fig-height: 3.6
+ggplot(filter(quakes_all, depth > 0), aes(depth, mw)) +
+  geom_point(alpha = 0.05, size = 0.4) +
+  geom_smooth(method = "gam", formula = y ~ s(x, bs = "cs"), colour = "#4C78A8", se = FALSE) +
+  geom_hline(yintercept = cutoff, colour = "#C0392B") +
+  scale_x_log10(breaks = c(1, 3, 10, 30, 70, 300, 700)) +
+  labs(x = "Depth (km, log scale)", y = "Moment magnitude (Mw)")
+```
+
+@fig-mw-depth shows the concern raised about the threshold: earthquakes below magnitude 5 are mostly shallow, so where we draw the line affects any comparison of magnitude across depths. This motivates the sensitivity analysis in @sec-rq2.
+
+# RQ1: Is fault type associated with depth?
+
+## Overall association
+
+Because neither variable is a cause of the other, we use a test that treats them symmetrically: a chi-square test of independence on the depth class × fault type table, with Cramér's $V$ as a measure of effect size ($V$ = 0 means no association, 1 a perfect one).
+
+```{r}
+#| label: tbl-rq1-tab
+#| tbl-cap: "Fault-type shares by depth class (Mw ≥ 5.0)."
+tb_main <- table(quakes$depth_class, quakes$fault)
+cs_main <- suppressWarnings(chisq.test(tb_main))
+v_main  <- cramers_v(tb_main)
+
+prop.table(tb_main, 1) |>
+  as.data.frame.matrix() |>
+  mutate(across(everything(), ~ scales::percent(.x, 0.1))) |>
+  rownames_to_column("Depth class") |>
+  mutate(n = fmt(as.vector(rowSums(tb_main)))) |>
+  kable(align = "lrrrr")
+```
+
+The association is clear: thrust earthquakes make up `r scales::percent(prop.table(tb_main, 1)[1, "thrust"], 1)` of shallow earthquakes but only `r scales::percent(prop.table(tb_main, 1)[3, "thrust"], 1)` of deep ones, while normal faulting nearly doubles from shallow to deep ($\chi^2$ = `r fmt(cs_main$statistic)`, df = `r cs_main$parameter`, $p$ < 0.001; Cramér's $V$ = `r round(v_main, 2)`).
+
+With about 45,000 earthquakes, almost any difference is statistically significant, so the effect size matters more than the $p$-value. A $V$ of `r round(v_main, 2)` is a modest association: depth class explains part, but far from all, of the variation in fault type. The $p$-value is also too optimistic because aftershocks are not independent of their main shock (see @sec-limitations).
+
+## Sensitivity to the magnitude threshold
+
+```{r}
+#| label: tbl-rq1-sens
+#| tbl-cap: "Fault-type association with depth at different magnitude thresholds."
+rq1_sens <- map_dfr(c(0, 5, 5.5, 6), function(k) {
+  d  <- filter(quakes_all, mw >= k)
+  tb <- table(d$depth_class, d$fault)
+  pr <- prop.table(tb, 1)
+  tibble(
+    Threshold = if (k == 0) "None" else paste0("Mw ≥ ", k),
+    n = fmt(nrow(d)),
+    `Thrust, shallow` = scales::percent(pr["Shallow", "thrust"], 0.1),
+    `Thrust, deep`    = scales::percent(pr["Deep", "thrust"], 0.1),
+    `Normal, shallow` = scales::percent(pr["Shallow", "normal"], 0.1),
+    `Normal, deep`    = scales::percent(pr["Deep", "normal"], 0.1),
+    `Cramér's V` = round(cramers_v(tb), 3)
+  )
+})
+kable(rq1_sens, align = "lrrrrrr")
+```
+
+@tbl-rq1-sens shows that the pattern does not depend on the threshold. At every threshold, thrust faulting is far more common in shallow than in deep earthquakes and normal faulting is more common in deep ones. The association becomes slightly **stronger** as the threshold rises ($V$ from `r rq1_sens[[7]][1]` to `r rq1_sens[[7]][4]`), so the threshold is not creating this result.
+
+## Does the pattern hold within regions? {#sec-regions}
+
+A peer asked whether the pattern would survive if earthquakes were separated by geography. This matters because deep earthquakes occur in only a few regions, so a global comparison could reflect differences between regions rather than a depth effect. We split the world into four broad zones by longitude and latitude.
+
+```{r}
+#| label: tbl-rq1-zone
+#| tbl-cap: "Share of thrust faulting by depth class within four broad zones (Mw ≥ 5.0). Shares for fewer than 30 deep events are not shown."
+zone_tab <- quakes |>
+  group_by(zone) |>
+  group_modify(function(d, ...) {
+    pr <- prop.table(table(d$depth_class, d$fault), 1)
+    tb <- table(droplevels(d$depth_class), d$fault)
+    tibble(
+      n = nrow(d),
+      n_deep = sum(d$depth_class == "Deep"),
+      th_sh = pr["Shallow", "thrust"],
+      th_int = pr["Intermediate", "thrust"],
+      th_deep = if (sum(d$depth_class == "Deep") >= 30) pr["Deep", "thrust"] else NA_real_,
+      V = cramers_v(tb)
+    )
+  }) |>
+  ungroup() |>
+  arrange(desc(n))
+
+zone_tab |>
+  transmute(Zone = zone, n = fmt(n), `Deep events` = fmt(n_deep),
+            `Thrust, shallow` = scales::percent(th_sh, 0.1),
+            `Thrust, intermediate` = scales::percent(th_int, 0.1),
+            `Thrust, deep` = ifelse(is.na(th_deep), "too few", scales::percent(th_deep, 0.1)),
+            `Cramér's V` = round(V, 3)) |>
+  kable(align = "lrrrrrr")
+```
+
+The regional results (@tbl-rq1-zone) refine the global finding. In the **Western Pacific** and the **Americas**, the two zones that contain almost all deep earthquakes, the share of thrust faulting falls sharply with depth, and the association is stronger than in the global data ($V$ ≈ `r round(zone_tab$V[zone_tab$zone == "Western Pacific"], 2)` and `r round(zone_tab$V[zone_tab$zone == "Americas"], 2)`). In **Europe, the Middle East & Asia**, by contrast, intermediate-depth earthquakes are *more* often thrusts than shallow ones, and the association is weaker. These intermediate events come mainly from continental collision zones such as the Hindu Kush, a different setting from the ocean subduction zones of the Pacific.
+
+So the global pattern is real but not universal: it describes subduction zones, where most deep earthquakes occur. This fits the geophysics. Shallow thrust earthquakes are produced on the boundary where one plate is pushed beneath another, and that contact zone extends only to moderate depth. Deeper earthquakes happen inside the sinking plate itself, under different stresses, and produce a different mix of fault types (Frohlich, 2006).
+
+# RQ2: Are deeper earthquakes larger? {#sec-rq2}
+
+We compare mean magnitude across depth classes with a linear regression of $M_w$ on depth class, with shallow earthquakes as the reference group. The coefficients are differences in mean magnitude between depth classes, with 95% confidence intervals.
+
+```{r}
+#| label: tbl-rq2-means
+#| tbl-cap: "Magnitude by depth class (Mw ≥ 5.0)."
+rq2_fit <- function(k) {
+  d <- filter(quakes_all, mw >= k)
+  m <- lm(mw ~ depth_class, data = d)
+  ci <- confint(m)
+  tibble(
+    Threshold = if (k == 0) "None" else paste0("Mw ≥ ", k),
+    k = k,
+    n = nrow(d),
+    term = c("Intermediate − Shallow", "Deep − Shallow"),
+    est = coef(m)[2:3], lo = ci[2:3, 1], hi = ci[2:3, 2],
+    p = summary(m)$coefficients[2:3, 4]
+  )
+}
+rq2 <- map_dfr(c(0, 5, 5.5, 6), rq2_fit)
+main_deep <- filter(rq2, k == 5, term == "Deep − Shallow")
+means5 <- quakes |> group_by(depth_class) |> summarise(n = n(), mean = mean(mw), median = median(mw))
+
+means5 |>
+  transmute(`Depth class` = depth_class, n = fmt(n),
+            `Mean Mw` = round(mean, 2), `Median Mw` = round(median, 2)) |>
+  kable(align = "lrrr")
+```
+
+At our main threshold, deep earthquakes are on average `r round(main_deep$est, 2)` magnitude units larger than shallow ones (95% CI `r round(main_deep$lo, 2)` to `r round(main_deep$hi, 2)`), while intermediate and shallow earthquakes have almost the same mean magnitude (@tbl-rq2-means).
+
+## Sensitivity to the threshold
+
+```{r fig-rq2-sens}
+#| label: fig-rq2-sens
+#| fig-cap: "Difference in mean magnitude from shallow earthquakes, with 95% confidence intervals, at four magnitude thresholds. The deep–shallow gap shrinks sharply as the threshold rises."
+#| fig-height: 3.3
+rq2 |>
+  mutate(Threshold = factor(Threshold, levels = unique(Threshold))) |>
+  ggplot(aes(Threshold, est, colour = term)) +
+  geom_hline(yintercept = 0, colour = "grey50") +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(width = 0.4)) +
+  scale_colour_manual(values = c(`Deep − Shallow` = "#D9622B", `Intermediate − Shallow` = "#4C78A8"),
+                      name = NULL) +
+  labs(x = "Magnitude threshold", y = "Difference in mean Mw") +
+  theme(legend.position = "top")
+```
+
+```{r}
+#| label: tbl-rq2-sens
+#| tbl-cap: "Deep minus shallow difference in mean magnitude at each threshold."
+rq2 |>
+  filter(term == "Deep − Shallow") |>
+  transmute(Threshold, n = fmt(n),
+            `Deep − Shallow` = round(est, 3),
+            `95% CI` = paste0("(", round(lo, 3), ", ", round(hi, 3), ")")) |>
+  kable(align = "lrrr")
+gap <- filter(rq2, term == "Deep − Shallow")
+```
+
+This is where the threshold matters, exactly as our instructor and peers suspected. With no threshold, deep earthquakes appear `r round(gap$est[1], 2)` units larger; at $M_w \geq 5.0$ the gap halves to `r round(gap$est[2], 2)`; and at 5.5 and 6.0 it falls to about `r round(gap$est[3], 2)`–`r round(gap$est[4], 2)` (@fig-rq2-sens, @tbl-rq2-sens). Most of the apparent difference therefore comes from **which earthquakes are in the sample**: many small shallow earthquakes are recorded, while small deep earthquakes are harder to detect and solve, which pulls the shallow average down.
+
+A small difference remains at every threshold and its confidence interval excludes zero, so deep earthquakes may be slightly larger on average. But a difference of under 0.1 magnitude units is small in practical terms, and we cannot rule out that it also reflects detection differences that persist above magnitude 6. Our answer to RQ2 is therefore: **depth is only weakly related to magnitude once sample selection is accounted for.**
+
+# RQ3: Predicting magnitude from depth and fault type
+
+Following our instructor's suggestion, we asked how well depth and fault type, two quantities that describe an earthquake's setting, predict its magnitude.
+
+**Set-up.** We used earthquakes with $M_w \geq 5.0$ and split them **by time**: models were trained on 1976–2010 and tested on 2011–2020. A random split would place aftershocks of the same sequence in both the training and test sets, letting a model "remember" a sequence and look better than it is; a time-based split avoids this data leakage. We compared four models:
+
+- **Baseline:** predict the training-set mean magnitude for every earthquake.
+- **Linear regression:** $M_w$ on log(depth + 1) and fault type.
+- **Regression tree:** depth and fault type (complexity parameter 0.001).
+- **Random forest:** depth and fault type (300 trees, minimum node size 50).
+
+We report root mean squared error (RMSE) and mean absolute error (MAE) on the test years; lower is better. The training set has `r fmt(sum(quakes$year <= 2010))` earthquakes and the test set `r fmt(sum(quakes$year > 2010))`.
+
+```{r}
+#| label: tbl-rq3
+#| tbl-cap: "Test-set performance: models trained on 1976–2010 and tested on 2011–2020."
+set.seed(380)
+train <- filter(quakes, year <= 2010)
+test  <- filter(quakes, year >  2010)
+
+fit_lm   <- lm(mw ~ log1p(pmax(depth, 0)) + fault, data = train)
+fit_tree <- rpart(mw ~ depth + fault, data = train, cp = 0.001)
+fit_rf   <- ranger(mw ~ depth + fault, data = train, num.trees = 300, min.node.size = 50, seed = 380)
+
+preds <- list(
+  `Baseline (mean)`   = rep(mean(train$mw), nrow(test)),
+  `Linear regression` = predict(fit_lm, test),
+  `Regression tree`   = predict(fit_tree, test),
+  `Random forest`     = predict(fit_rf, test)$predictions
+)
+rq3 <- tibble(
+  Model = names(preds),
+  RMSE = map_dbl(preds, ~ sqrt(mean((test$mw - .x)^2))),
+  MAE  = map_dbl(preds, ~ mean(abs(test$mw - .x)))
+) |>
+  mutate(`RMSE vs baseline` = scales::percent(RMSE / RMSE[1] - 1, 0.1))
+
+rq3 |>
+  mutate(across(c(RMSE, MAE), ~ round(.x, 3))) |>
+  kable(align = "lrrr")
+best <- rq3[which.min(rq3$RMSE), ]
+```
+
+All three models beat the baseline, but only barely (@tbl-rq3). The best model, the `r tolower(best$Model)`, lowers the test RMSE from `r round(rq3$RMSE[1], 3)` to `r round(best$RMSE, 3)` (a `r sub("-", "", best$"RMSE vs baseline")` reduction). In practical terms, knowing an earthquake's depth and fault type tells us almost nothing about how large it will be: the typical prediction error stays at about 0.35 magnitude units whichever model is used.
+
+This is a useful negative result and agrees with RQ2. Magnitude in this catalogue is driven by factors these models do not see, such as how large an area of the fault ruptured, which depth and fault type only weakly constrain. The small gain of the flexible models over linear regression suggests a mildly nonlinear depth effect (for example, slightly larger magnitudes among very deep events), but the gain is too small to matter. Adding location, as our instructor suggested, would be a natural extension.
+
+# Discussion and limitations {#sec-limitations}
+
+**Association, not causation.** Depth, fault type and magnitude are all consequences of the tectonic setting. Our results describe how these properties occur together; they do not say that depth causes a fault type or a size.
+
+**Dependence between earthquakes.** Aftershocks cluster in space and time around their main shock, so the catalogue's earthquakes are not independent observations. This makes the standard errors, confidence intervals and $p$-values in RQ1 and RQ2 too small. We therefore emphasise effect sizes (Cramér's $V$, differences in mean magnitude) over $p$-values, and used a time-based split in RQ3. Removing aftershocks (declustering) or using a bootstrap that resamples whole earthquake sequences would give more honest uncertainty estimates.
+
+**Catalogue completeness and the threshold.** The catalogue does not detect all small earthquakes, and detection varies with region, depth and year. Our sensitivity analysis shows that the fault-type result is robust to this, while the magnitude result is not: most of the apparent depth–magnitude relationship is created by the threshold.
+
+**Measurement choices.** The fault-type classes come from the rake of one nodal plane and treat oblique faulting crudely. Depth for many shallow events is fixed rather than measured, as the spikes at 10 and 33 km show. Our four zones are coarse longitude/latitude boxes, not true tectonic regions.
+
+**Scope.** Results apply to earthquakes of magnitude 5 and above recorded from 1976 to 2020, and the regional analysis shows that global averages can hide different behaviour in different tectonic settings.
+
+# Conclusion
+
+- **RQ1 — Fault type and depth:** Fault type is clearly associated with depth. Thrust earthquakes make up about `r scales::percent(prop.table(tb_main, 1)[1, "thrust"], 1)` of shallow earthquakes but only `r scales::percent(prop.table(tb_main, 1)[3, "thrust"], 1)` of deep ones, and this holds at every magnitude threshold. The pattern is driven by the subduction zones of the Western Pacific and the Americas and does not hold in every region.
+- **RQ2 — Size and depth:** Deep earthquakes look larger on average, but most of this difference disappears when the magnitude threshold is raised. What remains is under 0.1 magnitude units, so depth is at most weakly related to size.
+- **RQ3 — Prediction:** Depth and fault type predict magnitude only slightly better than always guessing the average (best model: `r sub("-", "", best$"RMSE vs baseline")` lower RMSE). An earthquake's setting tells us much more about *how* it slips than about *how large* it is.
+
+# References {.unnumbered}
+
+Dziewonski, A. M., Chou, T.-A., & Woodhouse, J. H. (1981). Determination of earthquake source parameters from waveform data for studies of global and regional seismicity. *Journal of Geophysical Research*, 86(B4), 2825–2852.
+
+Ekström, G., Nettles, M., & Dziewoński, A. M. (2012). The global CMT project 2004–2010: Centroid-moment tensors for 13,017 earthquakes. *Physics of the Earth and Planetary Interiors*, 200–201, 1–9.
+
+Frohlich, C. (2006). *Deep Earthquakes*. Cambridge University Press.
+
+Hanks, T. C., & Kanamori, H. (1979). A moment magnitude scale. *Journal of Geophysical Research*, 84(B5), 2348–2350.
+
+Global CMT Project. Global CMT Catalog (`jan76_dec20.ndk`). https://www.globalcmt.org. Accessed November 30, 2026.
+
+R Core Team (2025). *R: A language and environment for statistical computing*. R Foundation for Statistical Computing. Packages: tidyverse, rpart, ranger, knitr, maps.
+
+# Appendix A: Response to feedback {.unnumbered}
+
+**Instructor comments**
+
+1. *Why is depth treated as the predictor of fault type?* We agree that neither variable causes the other; both reflect the tectonic setting. We now frame RQ1 as an association and test it with a chi-square test of independence, which treats both variables symmetrically, reporting Cramér's $V$ as the effect size (Introduction; RQ1).
+2. *Predicting magnitude from fault type and depth.* We added this as RQ3. Using a time-based train/test split, the best model improved test RMSE over the mean-only baseline by only `r sub("-", "", best$"RMSE vs baseline")`, so depth and fault type carry little information about magnitude. Location is a natural extension.
+3. *The 5.0 threshold may bias the depth–magnitude relationship.* We explain why a threshold is needed (the catalogue is incomplete for small events) and repeated all inferential analyses at no threshold and at 5.0, 5.5 and 6.0. The concern was justified: the deep–shallow magnitude gap falls from `r round(gap$est[1], 2)` with no threshold to about `r round(gap$est[3], 2)` at 5.5, so most of it comes from sample selection. The fault-type association is unaffected (@tbl-rq1-sens, @fig-rq2-sens).
+
+**Peer comments**
+
+- *Would the fault-type pattern hold within geographic regions?* We repeated the analysis in four zones (@tbl-rq1-zone). The pattern holds strongly in the Western Pacific and the Americas but not in Europe, the Middle East & Asia, where intermediate-depth earthquakes are more often thrusts.
+- *Would a 5.5 threshold change the depth–magnitude relationship?* Yes. See instructor comment 3 and @sec-rq2.
+- *Connect the results back to the research questions.* The Conclusion now answers each question directly.
+- *Use a log scale for magnitude vs. depth?* Magnitude is already logarithmic, so we put depth on a log scale instead (@fig-depth, @fig-mw-depth).
+- *Why are thrusts rare at depth, and normal faults more common?* Thrust earthquakes mostly occur on the shallow contact between converging plates; deeper earthquakes occur inside the sinking plate under different stresses (RQ1; Frohlich, 2006).
+- *Is 44,000 earthquakes enough? Why exclude magnitudes below 5.0?* The sample is large enough to detect very small differences, so we report effect sizes alongside $p$-values. The bigger concern is that aftershocks are not independent, which we discuss as a limitation. Small earthquakes are excluded because the catalogue does not record them completely (@sec-threshold).
+
+# Appendix B: Reproducing this report {.unnumbered}
+
+1. Download the catalogue file `jan76_dec20.ndk` from globalcmt.org (Catalog → CMT Catalog Files) and save it in the `data/` folder.
+2. Open `gcmt-project.Rproj` in RStudio and install the packages: `install.packages(c("tidyverse", "rpart", "ranger", "knitr", "maps", "mgcv"))`.
+3. Render `report.qmd`. If `data/quakes.csv` is missing, the report first runs `01_get_data.R` to build it from the raw file. All random steps use `set.seed(380)`.
